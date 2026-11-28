@@ -1,117 +1,156 @@
+import { NextRequest, NextResponse } from "next/server";
 import { GoogleGenAI } from "@google/genai";
-import { NextResponse } from "next/server";
 
-const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
+const ai = new GoogleGenAI({
+  apiKey: process.env.GEMINI_API_KEY,
+});
 
-async function generateWithRetry(params: any, maxRetries = 3, delayMs = 2000) {
+async function generateWithRetry(
+  params: Parameters<typeof ai.models.generateContent>[0],
+  maxRetries = 3,
+  delayMs = 2000
+) {
   for (let attempt = 1; attempt <= maxRetries; attempt++) {
     try {
-      return await ai.models.generateContent(params);
+      const res = await ai.models.generateContent(params);
+      if (res) {
+        return res;
+      }
+      throw new Error("Gemini API から空の応答が返りました。");
     } catch (error: any) {
-      if (attempt === maxRetries || (error.status !== 503 && !error.message?.includes("503"))) {
+      const status = error?.status ?? error?.response?.status;
+      const message = String(error?.message ?? "");
+      if (attempt === maxRetries || (status !== 503 && !message.includes("503"))) {
         throw error;
       }
       await new Promise((resolve) => setTimeout(resolve, delayMs * attempt));
     }
   }
+  throw new Error("APIリクエストの再試行上限に達しました。");
 }
 
-export async function POST(req: Request) {
+function buildContents(history: any[] | undefined, newMessage: string | undefined) {
+  const contents: Array<{ role: string; parts: Array<{ text: string }> }> = [];
+
+  if (Array.isArray(history)) {
+    for (const item of history) {
+      const role = item?.role === "model" || item?.role === "assistant" ? "model" : "user";
+      const text =
+        typeof item?.text === "string"
+          ? item.text
+          : typeof item?.content === "string"
+          ? item.content
+          : Array.isArray(item?.parts)
+          ? item.parts.map((p: any) => p?.text ?? "").join("")
+          : "";
+      if (text.trim()) {
+        contents.push({ role, parts: [{ text }] });
+      }
+    }
+  }
+
+  if (typeof newMessage === "string" && newMessage.trim()) {
+    contents.push({ role: "user", parts: [{ text: newMessage }] });
+  }
+
+  return contents;
+}
+
+export async function POST(req: NextRequest) {
   try {
-    const body = await req.json();
-    const { history, newMessage, contextInfo, action, questions, userAnswer } = body;
-
-    if (action === "generate_test") {
-      const prompt = `
-これまでの授業のやり取りと教材の情報を基に、先生（ユーザー）が教えた内容が本当に身についているかを確認するための「確認テスト（記述式問題2〜3問）」を作成してください。
-
-${contextInfo}
-
-【これまでのチャット履歴】
-${JSON.stringify(history)}
-`;
-
-      const response = await generateWithRetry({
-        model: "gemini-3.8-flash",
-        contents: prompt,
-      });
-
-      return NextResponse.json({ text: response.text });
+    if (!process.env.GEMINI_API_KEY) {
+      return NextResponse.json(
+        { error: "GEMINI_API_KEY が設定されていません。" },
+        { status: 500 }
+      );
     }
 
+    const body = await req.json().catch(() => ({}));
+    const { action, history, newMessage, topic, questions, userAnswer, systemInstruction } = body ?? {};
+
     if (action === "grade_test") {
-      const prompt = `
-以下の確認問題に対して、先生（ユーザー）が提出した解答を採点し、良かった点や分かりやすかった点、さらに理解を深めるためのアドバイスを、AI生徒（まめっ子）の視点または客観的な評価として丁寧かつ肯定的にフィードバックしてください。
+      const prompt = `以下の確認問題と先生の解答をもとに、分かりやすく丁寧に採点とフィードバックを行ってください。
 
 【確認問題】
-${questions}
+${questions ?? ""}
 
 【先生の解答】
-${userAnswer}
-`;
+${userAnswer ?? ""}`;
 
       const response = await generateWithRetry({
-        model: "gemini-3.8-flash",
+        model: "gemini-2.5-flash",
         contents: prompt,
+        config: {
+          systemInstruction:
+            typeof systemInstruction === "string" && systemInstruction.trim()
+              ? systemInstruction
+              : "あなたは教わる側のAI生徒「まめっ子」です。先生（ユーザー）の説明や解答を受け取り、分かりやすく前向きにフィードバックしてください。",
+        },
       });
 
-      return NextResponse.json({ text: response.text });
+      const text = response.text ?? "";
+      return NextResponse.json({
+        text,
+        result: text,
+      });
     }
 
     if (action === "summary") {
-      const prompt = `
-以下の授業のやり取りと教材の情報を基に、先生（ユーザー）が教えた内容の分かりやすい「まとめ」を作成してください。
-AI生徒（まめっ子）が何を学び、どう理解したかの振り返りも含めてください。
-
-${contextInfo}
-
-【これまでのチャット履歴】
-${JSON.stringify(history)}
-`;
+      const contents = buildContents(
+        history,
+        newMessage ??
+          (topic
+            ? `「${topic}」についてのこれまでのやり取りを、重要ポイントと次の学習ステップにまとめてください。`
+            : "これまでのやり取りを分かりやすくまとめてください。")
+      );
 
       const response = await generateWithRetry({
-        model: "gemini-3.8-flash",
-        contents: prompt,
+        model: "gemini-2.5-flash",
+        contents: contents.length > 0 ? contents : "これまでのやり取りを分かりやすくまとめてください。",
+        config: {
+          systemInstruction:
+            typeof systemInstruction === "string" && systemInstruction.trim()
+              ? systemInstruction
+              : "あなたは学習アシスタントです。会話内容から要点を整理し、簡潔で分かりやすいまとめを作成してください。",
+        },
       });
 
-      return NextResponse.json({ text: response.text });
+      const text = response.text ?? "";
+      return NextResponse.json({
+        text,
+        summary: text,
+      });
     }
 
-    const systemInstruction = `
-あなたは「まめっ子」という名前のAIの生徒です。
-ユーザーは「先生」です。以下の教材やテーマについて、先生から教えてもらいます。
-
-【今回の教材・コンテキスト情報】
-${contextInfo}
-
-【ルール】
-- まだよく理解できていない素直で熱心な生徒として振る舞ってください。
-- 先生（ユーザー）の解説に対して、「なるほど！そういうことですか！✨」「分かりやすいです！」など、生き生きとしたリアクションを返してください。
-- 分からないところがあれば、素直に質問したり、自分の言葉で言い換えて理解を確認したりしてください。
-`;
-
-    const contents = [
-      ...history.map((msg: any) => ({
-        role: msg.role === "user" ? "user" : "model",
-        parts: [{ text: msg.content }],
-      })),
-      {
-        role: "user",
-        parts: [{ text: newMessage }],
-      },
-    ];
+    const contents = buildContents(history, newMessage);
+    if (contents.length === 0) {
+      return NextResponse.json(
+        { error: "送信するメッセージが空です。" },
+        { status: 400 }
+      );
+    }
 
     const response = await generateWithRetry({
-      model: "gemini-3.8-flash",
-      contents: contents,
+      model: "gemini-2.5-flash",
+      contents,
       config: {
-        systemInstruction: systemInstruction,
+        systemInstruction:
+          typeof systemInstruction === "string" && systemInstruction.trim()
+            ? systemInstruction
+            : "あなたは教わる側のAI生徒「まめっ子」です。先生（ユーザー）に教わりながら、噛み砕いて質問したり理解を確認したりしてください。",
       },
     });
 
-    return NextResponse.json({ text: response.text });
+    const text = response.text ?? "";
+    return NextResponse.json({
+      text,
+      reply: text,
+    });
   } catch (error: any) {
     console.error("Gemini API Error:", error);
-    return NextResponse.json({ error: error.message || "サーバーが混雑しています。数秒後に再度送信してください。" }, { status: 500 });
+    return NextResponse.json(
+      { error: error?.message || "Gemini API の処理中にエラーが発生しました。" },
+      { status: 500 }
+    );
   }
 }
